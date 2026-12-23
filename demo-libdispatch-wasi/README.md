@@ -108,11 +108,11 @@ The C examples link `libdispatch.a`, `libBlocksRuntime.a`, three wasi-libc emula
 WASI gives the program one thread. So libdispatch cannot run work on other threads. It runs all work on the one thread, at known points.
 
 - `dispatch_async` never runs the block before it returns. The block waits in its queue.
-- Queued work runs at a pump point. These are the pump points:
+- Queued work runs in one of two places:
   - `dispatch_main()`. A command module calls it, as examples 01 to 05 do.
   - A host turn. A host event loop calls the private SPI `_dispatch_wasi_event_loop_perform()`, as examples 06 and 07 do.
-  - A blocking Dispatch wait at top level, for example `dispatch_semaphore_wait` in `main()`. The wait runs other queued work until it can finish. It never runs main-queue work, as on Darwin and Linux.
-- A blocking wait inside a block that Dispatch runs cannot run other work. An indefinite wait there stops the program with a message such as `Deadlock: semaphore wait from a work item`.
+- A blocking Dispatch wait runs no queued work. If nothing has to run for it, it returns at once. A timed wait sleeps to its deadline and times out. A wait without a timeout that needs queued work can never end, so it stops the program with a message such as `Deadlock: semaphore wait on single-threaded WASI`. This is also true for a `dispatch_sync` behind queued work.
+- To run code after queued work, use a callback such as `dispatch_group_notify`, and not a wait.
 - `dispatch_main()` runs the queued work. When only timers are left, it sleeps until the next timer is due. It never returns. If nothing is left that can make more work, it stops the program with a message that starts with `dispatch_main() with no work`. So a command module ends with `exit(0)` from its last block.
 
 ## WasmKit versions

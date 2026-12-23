@@ -1,6 +1,7 @@
 // Timers, cancellation, and blocking waits with Dispatch on WASI.
 //
-// Part 1 runs in main() and shows how a blocking wait behaves on one thread.
+// Part 1 shows how a blocking wait behaves on one thread, and what to use
+// instead of one.
 // Part 2 sets up timers, then calls dispatchMain() to run them.
 import Dispatch
 
@@ -10,27 +11,34 @@ import WASILibc
 
 // MARK: Part 1: blocking waits
 
-// A wait in main() runs other queued work until the wait can finish. Here a
-// closure on a global queue signals the semaphore, and the wait runs it.
+// A wait that is already satisfied returns at once.
 let semaphore = DispatchSemaphore(value: 0)
-DispatchQueue.global().async {
-    print("1. the global-queue closure ran inside the wait")
-    semaphore.signal()
-}
+semaphore.signal()
 semaphore.wait()
-print("1. the wait returned after the signal")
+print("1. a wait after a signal returned at once")
 
-// A timed wait with nothing to run times out at its deadline.
+// A wait runs no queued work, because there is no other thread to run it. The
+// queued closure below would signal the semaphore, but it cannot run yet. So
+// the timed wait sleeps to its deadline and times out. The same wait without a
+// timeout could never end, so it stops the program with a message that starts
+// with "Deadlock:".
+var closureRan = false
+DispatchQueue.global().async { closureRan = true }
 let result = semaphore.wait(timeout: .now() + .milliseconds(50))
-print("2. a timed wait with no signal returned .\(result == .timedOut ? "timedOut" : "success")")
+print("2. a timed wait returned .\(result == .timedOut ? "timedOut" : "success"), "
+    + "and the queued closure ran: \(closureRan)")
 
-// A wait never runs main-queue work, as on Darwin and Linux. The main-queue
-// closure waits for dispatchMain().
-var mainQueueRan = false
-DispatchQueue.main.async { mainQueueRan = true }
-DispatchQueue.global().async { semaphore.signal() }
-semaphore.wait()
-print("3. after the wait, the main-queue closure ran: \(mainQueueRan)")
+// To run code after queued work, use a callback and not a wait. The group
+// calls notify when its closures are done.
+var notified = false
+let group = DispatchGroup()
+DispatchQueue.global().async(group: group) {
+    print("3. the group closure ran in dispatchMain()")
+}
+group.notify(queue: .main) {
+    notified = true
+    print("3. notify ran after the group closure")
+}
 
 // MARK: Part 2: timers
 
@@ -55,10 +63,10 @@ let start = DispatchTime.now()
 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) {
     let elapsed = (DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
     print("5. asyncAfter ran after \(elapsed) ms, with \(ticks) timer ticks")
-    print(ticks == 4 && mainQueueRan ? "done" : "FAIL: unexpected state")
+    print(ticks == 4 && closureRan && notified ? "done" : "FAIL: unexpected state")
     exit(0)
 }
 
-// dispatchMain() runs the main-queue closure from step 3, then sleeps until
-// each timer is due.
+// dispatchMain() runs the closures that part 1 queued, then sleeps until each
+// timer is due.
 dispatchMain()
