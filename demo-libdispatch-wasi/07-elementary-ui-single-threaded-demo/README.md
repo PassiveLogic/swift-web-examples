@@ -14,13 +14,13 @@ Open http://127.0.0.1:8080 in a browser.
 1. Queue blocks with the **Queue work** buttons: main-queue blocks, global-queue blocks at three QoS levels, blocks that repeat by queueing themselves again, a block that the C API queues, and an `asyncAfter` timer.
 2. Press **Step**. The page calls `_dispatch_wasi_event_loop_perform()` for one drain step, and adds a box to **Drain steps**. The box shows what the step ran.
 3. Press **Auto step** to step every 300 ms.
-4. Press **Top-level wait** to wait for a semaphore in the click handler. A utility block signals it.
+4. Press **Try a wait** to wait for a semaphore in the click handler, without a sleep. The page also queues a utility block that signals it.
 
 Things to try:
 
 - Queue a repeating main block and a repeating utility block. The main queue and the root queues take turns, so neither one keeps the thread.
 - Queue blocks at all three QoS levels. The root queues run from the highest QoS down.
-- Queue a main block and a default block, then press **Top-level wait**. The wait runs the default block and the signal, but the main block stays pending. A wait never runs main-queue work.
+- Press **Try a wait**. The wait times out, and the block that signals the semaphore stays pending, because a wait runs no queued work. Press **Step** to run the block, then press **Try a wait** again. Now the wait gets the signal.
 - Queue an `asyncAfter` timer. The next two steps are manager steps. The first one takes the timer registration, and the second one arms the timer. Then **Next timer** shows the delay. When the timer is due, a timer step fires it, and a later step runs its block.
 
 ## The code

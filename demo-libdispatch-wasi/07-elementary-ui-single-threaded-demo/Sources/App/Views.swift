@@ -32,8 +32,8 @@ struct RunControls {
                     .onClick { _ in driver.step() }
                 button { driver.autoRun ? "Stop" : "Auto step" }
                     .onClick { _ in driver.toggleAutoRun() }
-                button { "Top-level wait" }
-                    .onClick { _ in driver.topLevelWait() }
+                button { "Try a wait" }
+                    .onClick { _ in driver.tryWait() }
                 button { "Clear history" }
                     .onClick { _ in driver.clearSteps() }
             }

@@ -28,7 +28,7 @@ struct PendingBlock {
     let lane: Lane
 }
 
-/// What one drain step, or one top-level wait, ran.
+/// What one drain step, or one wait, did.
 struct StepRecord {
     enum Kind: String {
         case main, root, internalStep = "internal", idle, wait
@@ -137,14 +137,25 @@ final class DispatchDriver {
         refreshNextTimer()
     }
 
-    /// Wait for a semaphore in a click handler. The utility block signals it.
-    /// A top-level wait runs root-queue blocks and timers, but never
-    /// main-queue blocks.
-    func topLevelWait() {
-        let semaphore = DispatchSemaphore(value: 0)
-        enqueue(.utility, "signal") { semaphore.signal() }
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var signalQueued = false
+
+    /// Try to wait for a semaphore in a click handler, without a sleep. The
+    /// first call queues a utility block that signals the semaphore. A wait
+    /// runs no queued work, so the wait times out, and the block stays in its
+    /// queue. After a step runs the block, the next call gets the signal.
+    func tryWait() {
+        if !signalQueued {
+            signalQueued = true
+            enqueue(.utility, "signal") { self.semaphore.signal() }
+        }
         ranInThisStep = []
-        semaphore.wait()
+        if semaphore.wait(timeout: .now()) == .success {
+            signalQueued = false
+            ranInThisStep.append("got the signal")
+        } else {
+            ranInThisStep.append("timed out, ran nothing")
+        }
         record(kind: .wait)
         refreshNextTimer()
     }
@@ -178,7 +189,7 @@ final class DispatchDriver {
         case .root: title = "root queue"
         case .internalStep: title = "timer or manager"
         case .idle: title = "no work"
-        case .wait: title = "top-level wait"
+        case .wait: title = "wait"
         }
         steps.append(StepRecord(number: nextStepNumber, kind: kind,
                                 title: title, ran: ranInThisStep))

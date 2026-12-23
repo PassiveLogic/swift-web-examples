@@ -5,13 +5,11 @@
 // passes. run.sh checks for the summary line, exit status 0, and no FAIL line.
 //
 // One rule explains most of this file. WASI gives the program one thread.
-// So dispatch_async never runs a block before it returns. Queued work runs
-// later, at a "pump point":
-//   - a blocking Dispatch wait at top level (semaphore, group, or a
-//     dispatch_sync that must wait for earlier work)
-//   - dispatch_main()
-// Because of this rule, every wait in this file happens in main(), never
-// inside a block that Dispatch runs.
+// So dispatch_async never runs a block before it returns, and a blocking wait
+// runs no queued work. Queued work runs in dispatch_main().
+// Because of this rule, each check runs as a main-queue block. A check that
+// needs queued work ends in a callback, for example dispatch_group_notify, and
+// not after a wait. The last step of each check calls next_check().
 
 #include <dispatch/dispatch.h>
 
@@ -50,35 +48,34 @@ static dispatch_time_t in_ms(int64_t ms)
 	return dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC_I64);
 }
 
+// Queue the next check on the main queue.
+static void next_check(void);
+
 // 1. dispatch_async to a global queue.
 //    The block must not run before dispatch_async returns.
-//    A semaphore wait at top level lets the block run.
 static void check_async(void)
 {
-	__block bool ran = false;
-	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	static bool ran, ran_too_early;
 	dispatch_queue_t global = dispatch_get_global_queue(
 			DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
 
 	dispatch_async(global, ^{
 		ran = true;
-		dispatch_semaphore_signal(done);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			report(ran && !ran_too_early, "async",
+					"global-queue block ran later, not inside dispatch_async");
+			next_check();
+		});
 	});
-	bool ran_too_early = ran;
-
-	long timed_out = dispatch_semaphore_wait(done, in_ms(2000));
-	report(!ran_too_early && ran && timed_out == 0, "async",
-			"global-queue block ran later, not inside dispatch_async");
+	ran_too_early = ran;
 }
 
 // 2. A serial queue runs blocks one at a time, in FIFO order.
 static void check_serial_fifo(void)
 {
 	enum { COUNT = 8 };
-	// Blocks cannot capture C arrays, so the block writes through a pointer.
-	int order_storage[COUNT];
-	int *order = order_storage;
-	__block int next = 0;
+	static int order[COUNT];
+	static int next = 0;
 	dispatch_queue_t serial = dispatch_queue_create("demo.serial", NULL);
 	dispatch_group_t group = dispatch_group_create();
 
@@ -87,72 +84,64 @@ static void check_serial_fifo(void)
 			order[next++] = i;
 		});
 	}
-	long timed_out = dispatch_group_wait(group, in_ms(2000));
-
-	bool in_order = (timed_out == 0 && next == COUNT);
-	for (int i = 0; in_order && i < COUNT; i++) {
-		in_order = (order[i] == i);
-	}
-	report(in_order, "serial-fifo", "8 blocks on a serial queue ran in order");
+	dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+		bool in_order = (next == COUNT);
+		for (int i = 0; in_order && i < COUNT; i++) {
+			in_order = (order[i] == i);
+		}
+		report(in_order, "serial-fifo",
+				"8 blocks on a serial queue ran in order");
+		next_check();
+	});
 	dispatch_release(group);
 	dispatch_release(serial);
 }
 
-// 3. dispatch_sync runs the block before it returns.
-//    When earlier async work is still queued, dispatch_sync waits for it.
-//    That wait is a pump point.
+// 3. dispatch_sync on an idle queue runs the block before it returns.
+//    A dispatch_sync behind queued work must wait for that work. On one thread
+//    it can never end, so libdispatch stops the program with a message.
 static void check_sync(void)
 {
-	dispatch_queue_t serial = dispatch_queue_create("demo.sync", NULL);
+	dispatch_queue_t outer = dispatch_queue_create("demo.outer", NULL);
+	dispatch_queue_t inner = dispatch_queue_create("demo.inner", NULL);
 	__block int value = 0;
 
-	dispatch_sync(serial, ^{
+	dispatch_sync(outer, ^{
 		value = 1;
-	});
-	bool idle_ok = (value == 1);
-
-	dispatch_async(serial, ^{
-		value = 2;
-	});
-	__block int seen = 0;
-	dispatch_sync(serial, ^{
-		seen = value;
+		dispatch_sync(inner, ^{
+			value += 1;
+		});
 	});
 
-	report(idle_ok && seen == 2, "sync",
-			"dispatch_sync ran inline, then waited for earlier async work");
-	dispatch_release(serial);
+	report(value == 2, "sync",
+			"dispatch_sync ran inline, also inside another dispatch_sync");
+	dispatch_release(inner);
+	dispatch_release(outer);
+	next_check();
 }
 
-// 4. A group tracks several blocks. dispatch_group_wait blocks until all of
-//    them finish. dispatch_group_notify runs a block after that.
+// 4. A group tracks several blocks. dispatch_group_notify runs a block after
+//    all of them finish. The group is then empty, so dispatch_group_wait
+//    returns at once.
 static void check_group(void)
 {
+	static int finished = 0;
 	dispatch_group_t group = dispatch_group_create();
 	dispatch_queue_t global = dispatch_get_global_queue(
 			DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
-	dispatch_semaphore_t notified = dispatch_semaphore_create(0);
-	__block int finished = 0;
-	__block int finished_at_notify = -1;
 
 	for (int i = 0; i < 4; i++) {
 		dispatch_group_async(group, global, ^{
 			finished++;
 		});
 	}
-	dispatch_group_notify(group, global, ^{
-		finished_at_notify = finished;
-		dispatch_semaphore_signal(notified);
+	dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+		long wait_result = dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+		report(finished == 4 && wait_result == 0, "group",
+				"notify ran after 4 blocks, then group wait returned at once");
+		dispatch_release(group);
+		next_check();
 	});
-
-	long wait_result = dispatch_group_wait(group, in_ms(2000));
-	long notify_result = dispatch_semaphore_wait(notified, in_ms(2000));
-
-	report(wait_result == 0 && notify_result == 0 && finished == 4 &&
-			finished_at_notify == 4, "group",
-			"group wait saw 4 blocks finish, then notify ran");
-	dispatch_release(notified);
-	dispatch_release(group);
 }
 
 // 5. Semaphores: a signal lets one wait go through at once.
@@ -174,40 +163,32 @@ static void check_semaphore(void)
 			(long long)waited);
 	report(first == 0 && second != 0 && waited >= 50, "semaphore", detail);
 	dispatch_release(sema);
+	next_check();
 }
 
 // 6. dispatch_after runs a block no earlier than its deadline.
 static void check_after(void)
 {
-	dispatch_semaphore_t done = dispatch_semaphore_create(0);
-	dispatch_queue_t global = dispatch_get_global_queue(
-			DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
-	__block int64_t fired_at = 0;
 	int64_t start = now_ms();
 
-	dispatch_after(in_ms(100), global, ^{
-		fired_at = now_ms();
-		dispatch_semaphore_signal(done);
+	dispatch_after(in_ms(100), dispatch_get_main_queue(), ^{
+		int64_t delay = now_ms() - start;
+		char detail[128];
+		snprintf(detail, sizeof(detail),
+				"block asked for 100 ms, ran after %lld ms", (long long)delay);
+		report(delay >= 100, "after", detail);
+		next_check();
 	});
-	long timed_out = dispatch_semaphore_wait(done, in_ms(5000));
-
-	int64_t delay = fired_at - start;
-	char detail[128];
-	snprintf(detail, sizeof(detail),
-			"block asked for 100 ms, ran after %lld ms", (long long)delay);
-	report(timed_out == 0 && delay >= 100, "after", detail);
-	dispatch_release(done);
 }
 
 // 7. A repeating timer source fires every 20 ms.
 //    After 5 fires it cancels itself. The cancel handler then runs.
 static void check_timer(void)
 {
+	static int fires = 0;
 	dispatch_queue_t queue = dispatch_queue_create("demo.timer", NULL);
-	dispatch_semaphore_t cancelled = dispatch_semaphore_create(0);
 	dispatch_source_t timer = dispatch_source_create(
 			DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-	__block int fires = 0;
 	int64_t start = now_ms();
 
 	dispatch_source_set_timer(timer, in_ms(20), 20 * NSEC_PER_MSEC, 0);
@@ -218,20 +199,18 @@ static void check_timer(void)
 		}
 	});
 	dispatch_source_set_cancel_handler(timer, ^{
-		dispatch_semaphore_signal(cancelled);
+		int64_t elapsed = now_ms() - start;
+		dispatch_release(timer);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			char detail[128];
+			snprintf(detail, sizeof(detail),
+					"timer fired %d times in %lld ms, then cancelled itself",
+					fires, (long long)elapsed);
+			report(fires == 5 && elapsed >= 100, "timer", detail);
+			next_check();
+		});
 	});
 	dispatch_resume(timer);
-
-	long timed_out = dispatch_semaphore_wait(cancelled, in_ms(5000));
-	int64_t elapsed = now_ms() - start;
-
-	char detail[128];
-	snprintf(detail, sizeof(detail),
-			"timer fired %d times in %lld ms, then cancelled itself",
-			fires, (long long)elapsed);
-	report(timed_out == 0 && fires == 5 && elapsed >= 100, "timer", detail);
-	dispatch_release(timer);
-	dispatch_release(cancelled);
 	dispatch_release(queue);
 }
 
@@ -256,6 +235,7 @@ static void check_apply(void)
 	}
 	report(each_once && sum == 45, "apply",
 			"10 iterations each ran once, index sum is 45");
+	next_check();
 }
 
 // 9. dispatch_once runs its block exactly one time.
@@ -275,40 +255,37 @@ static void check_once(void)
 	run_once();
 	run_once();
 	report(once_calls == 1, "once", "3 calls, the block ran 1 time");
+	next_check();
 }
 
 // 10. A user-data source with DATA_ADD adds up merged values.
-//     All 3 merges happen before the next pump point. So the handler
-//     runs one time and sees the total.
+//     All 3 merges happen in one main-queue block, and the handler cannot run
+//     until that block returns. So it runs one time and sees the total.
 static void check_data_add_source(void)
 {
+	static int calls = 0;
 	dispatch_queue_t queue = dispatch_queue_create("demo.data-add", NULL);
-	dispatch_semaphore_t handled = dispatch_semaphore_create(0);
 	dispatch_source_t source = dispatch_source_create(
 			DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, queue);
-	__block unsigned long total = 0;
-	__block int calls = 0;
 
 	dispatch_source_set_event_handler(source, ^{
-		total += dispatch_source_get_data(source);
+		unsigned long total = dispatch_source_get_data(source);
 		calls++;
-		dispatch_semaphore_signal(handled);
+		dispatch_source_cancel(source);
+		dispatch_release(source);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			char detail[128];
+			snprintf(detail, sizeof(detail),
+					"merged 1+2+3, handler saw %lu in %d call(s)", total, calls);
+			report(total == 6 && calls == 1, "data-add-source", detail);
+			next_check();
+		});
 	});
 	dispatch_resume(source);
 
 	dispatch_source_merge_data(source, 1);
 	dispatch_source_merge_data(source, 2);
 	dispatch_source_merge_data(source, 3);
-	long timed_out = dispatch_semaphore_wait(handled, in_ms(2000));
-
-	char detail[128];
-	snprintf(detail, sizeof(detail),
-			"merged 1+2+3, handler saw %lu in %d call(s)", total, calls);
-	report(timed_out == 0 && total == 6 && calls == 1, "data-add-source",
-			detail);
-	dispatch_source_cancel(source);
-	dispatch_release(source);
-	dispatch_release(handled);
 	dispatch_release(queue);
 }
 
@@ -343,6 +320,7 @@ static void check_data(void)
 	dispatch_release(joined);
 	dispatch_release(second);
 	dispatch_release(first);
+	next_check();
 }
 
 // 12. dispatch_main() runs the main queue. It also sleeps until the next
@@ -371,25 +349,42 @@ static void finish(void *context)
 	exit(checks_failed == 0 ? 0 : 1);
 }
 
+static void check_dispatch_main(void)
+{
+	main_start_ms = now_ms();
+	dispatch_after_f(in_ms(50), dispatch_get_main_queue(), NULL, finish);
+}
+
+static void (*const checks[])(void) = {
+	check_async,
+	check_serial_fifo,
+	check_sync,
+	check_group,
+	check_semaphore,
+	check_after,
+	check_timer,
+	check_apply,
+	check_once,
+	check_data_add_source,
+	check_data,
+	check_dispatch_main,
+};
+
+static void next_check(void)
+{
+	static size_t next = 0;
+	void (*check)(void) = checks[next++];
+	dispatch_async(dispatch_get_main_queue(), ^{
+		check();
+	});
+}
+
 int main(void)
 {
 	// Line buffering keeps the output if the program traps part way.
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	printf("libdispatch on WASI: basic checks\n");
 
-	check_async();
-	check_serial_fifo();
-	check_sync();
-	check_group();
-	check_semaphore();
-	check_after();
-	check_timer();
-	check_apply();
-	check_once();
-	check_data_add_source();
-	check_data();
-
-	main_start_ms = now_ms();
-	dispatch_after_f(in_ms(50), dispatch_get_main_queue(), NULL, finish);
+	next_check();
 	dispatch_main();
 }
